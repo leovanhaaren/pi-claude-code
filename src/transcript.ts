@@ -11,6 +11,7 @@ import {
   type SystemMessage,
   type TextContent,
   type Tool,
+  type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
@@ -59,6 +60,10 @@ function nativeToolUseId(id: string): string {
 }
 
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
+  return closeToolCalls(normalizeForeignMessages(messages, model));
+}
+
+function normalizeForeignMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
   return messages.map((message) => {
     if (message.role === "toolResult") {
@@ -86,6 +91,60 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       }),
     };
   });
+}
+
+/**
+ * Mirror pi-ai's transformMessages second pass: skip errored or aborted
+ * assistant turns, and answer tool calls left without results by the next
+ * assistant or user message with an error result, so every tool_use is
+ * followed by its tool_result. System messages between a call and its results
+ * are held until after the results.
+ */
+function closeToolCalls(messages: Message[]): Message[] {
+  const result: Message[] = [];
+  let pendingToolCalls: ToolCall[] = [];
+  let existingToolResultIds = new Set<string>();
+  const heldSystemMessages: Message[] = [];
+  const closePendingToolCalls = () => {
+    for (const toolCall of pendingToolCalls) {
+      if (existingToolResultIds.has(toolCall.id)) continue;
+      result.push({
+        role: "toolResult",
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: Date.now(),
+      });
+    }
+    pendingToolCalls = [];
+    existingToolResultIds = new Set();
+    result.push(...heldSystemMessages);
+    heldSystemMessages.length = 0;
+  };
+
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      closePendingToolCalls();
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      const toolCalls = message.content.filter((block): block is ToolCall => block.type === "toolCall");
+      if (toolCalls.length > 0) {
+        pendingToolCalls = toolCalls;
+        existingToolResultIds = new Set();
+      }
+      result.push(message);
+    } else if (message.role === "toolResult") {
+      existingToolResultIds.add(message.toolCallId);
+      result.push(message);
+    } else if (message.role === "system" && pendingToolCalls.length > 0) {
+      heldSystemMessages.push(message);
+    } else {
+      if (message.role === "user") closePendingToolCalls();
+      result.push(message);
+    }
+  }
+  closePendingToolCalls();
+  return result;
 }
 
 function clone<T>(value: T): T {
