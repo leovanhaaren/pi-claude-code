@@ -70,7 +70,7 @@ test("maps CLI output to summary and de-duplicated sources", () => {
   assert.deepEqual(result.sources.map((s) => s.url), ["https://a.test", "https://b.test"]);
   assert.equal(
     formatSearchResult(result),
-    "Web search results for: q\n\nSummary text\n\nSources:\n[1] A again - https://a.test\n[2] B - https://b.test",
+    "Web search results for: q\n\nSummary text\n\nSources:\n1. A: https://a.test\n2. B: https://b.test",
   );
 });
 
@@ -140,7 +140,7 @@ console.log(JSON.stringify(${JSON.stringify(done("Node 26 is LTS"))}));
   const out = await tool.execute("id", { query: "node lts", allowedDomains: ["nodejs.org"], recency: "month" }, undefined, undefined, {} as never);
   const text = (out.content[0] as { text: string }).text;
   assert.match(text, /Node 26 is LTS/u);
-  assert.match(text, /\[1\] Node - https:\/\/nodejs.org/u);
+  assert.match(text, /1\. Node: https:\/\/nodejs.org/u);
   const args = JSON.parse((await readFile(env.ARGS_LOG, "utf8")).trim()) as string[];
   assert.match(args[1], /allowed_domains to: \["nodejs.org"\]/u);
   assert.equal(args[args.indexOf("--tools") + 1], "WebSearch");

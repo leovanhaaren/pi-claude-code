@@ -104,7 +104,7 @@ Parameters:
   has no date filter, so this is passed as a preference in the query.
 
 The result is a text summary followed by numbered sources
-(`[1] title - url`) for citing; the structured form is in the result details.
+(`1. title: url`) for citing; the structured form is in the result details.
 Each search runs a separate, short Claude Code process with only its
 `WebSearch` tool allowed, no MCP servers and no Pi tools, and counts against
 your plan limits like any other request. Failures (Claude Code missing or

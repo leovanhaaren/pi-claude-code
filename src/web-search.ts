@@ -171,7 +171,8 @@ export function parseSearchOutput(
   if (!searched) throw new Error("Claude Code did not run WebSearch (the tool may be disabled or refused for this account)");
   const summary = String(final.result ?? "").trim();
   if (!summary && !sources.length) throw new Error(`Claude Code web search returned no results for ${JSON.stringify(query)}`);
-  const unique = new Map(sources.map((source) => [source.url, source]));
+  const unique = new Map<string, WebSearchSource>();
+  for (const source of sources) if (!unique.has(source.url)) unique.set(source.url, source);
   return { query, summary, sources: [...unique.values()] };
 }
 
@@ -179,7 +180,7 @@ export function parseSearchOutput(
 export function formatSearchResult(result: WebSearchResult): string {
   const lines = [`Web search results for: ${result.query}`, "", result.summary || "(no summary)"];
   if (result.sources.length) {
-    lines.push("", "Sources:", ...result.sources.map((source, index) => `[${index + 1}] ${source.title} - ${source.url}`));
+    lines.push("", "Sources:", ...result.sources.map((source, index) => `${index + 1}. ${source.title}: ${source.url}`));
   }
   return lines.join("\n");
 }
