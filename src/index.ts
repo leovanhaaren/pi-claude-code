@@ -12,7 +12,7 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerCommand("claude-code-status", {
     description: "Check the Claude Code executable and subscription login",
     handler: async (_args, ctx) => {
-      const status = await getClaudeStatus(claudeCodeEnv(), ctx.signal);
+      const status = await getClaudeStatus(claudeCodeEnv(), ctx.signal, { fresh: true });
       if (!status.available || !status.loggedIn) {
         ctx.ui.notify(status.detail ?? "Claude Code is not ready", "error");
         return;

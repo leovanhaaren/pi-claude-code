@@ -217,19 +217,89 @@ function statusPayload(stdout: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+/** How long a `claude auth status` answer is reused, long enough to cover one model-catalog refresh. */
+const STATUS_TTL_MS = 30_000;
+
+/** An answer, by the environment it was read in, with the `claude auth status` call that waiters share. */
+interface StatusAnswer {
+  at: number;
+  status: Promise<ClaudeStatus>;
+  settled: boolean;
+}
+
+const statusCache = new Map<string, StatusAnswer>();
+
+export interface ClaudeStatusOptions {
+  /** Reads Claude Code now instead of reusing an answer taken within `STATUS_TTL_MS`, for a command that asks. */
+  fresh?: boolean;
+}
+
+/** Settles like `promise`, or rejects at once when `signal` aborts, so one caller's patience never binds another. */
+function orAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const aborted = () => reject(signal.reason ?? new Error("aborted"));
+    signal.addEventListener("abort", aborted, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", aborted); resolve(value); },
+      (error) => { signal.removeEventListener("abort", aborted); reject(error); },
+    );
+  });
+}
+
+/** The key a status answer is cached under: the environment the probe reads, independent of its order. */
+function statusKey(env: Record<string, string>): string {
+  const entries = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+function startStatus(env: Record<string, string>, key: string): StatusAnswer {
+  const status = probeClaudeStatus(env);
+  const answer: StatusAnswer = { at: Date.now(), status, settled: false };
+  const settle = (failed: boolean) => () => {
+    answer.settled = true;
+    // A call that failed is not an answer: the next ask starts a new one instead of repeating the rejection.
+    if (failed && statusCache.get(key) === answer) statusCache.delete(key);
+  };
+  status.then(settle(false), settle(true));
+  return answer;
+}
+
+/**
+ * The Claude Code login state, shared by the callers that ask within `STATUS_TTL_MS`: Pi asks every provider for its
+ * auth state several times per start and per `/reload`, so those asks wait on one `claude auth status` process instead
+ * of one each. The process is not tied to any caller's signal - one caller that stops waiting must not take the answer
+ * from the others - and each caller's own cancellation still applies through `orAbort`.
+ */
 export async function getClaudeStatus(
   envInput: Record<string, string | undefined> = process.env,
   signal?: AbortSignal,
+  options: ClaudeStatusOptions = {},
 ): Promise<ClaudeStatus> {
   const env = claudeEnvironment(envInput);
+  // The answer is whatever the probe asked of this exact environment, so its digest is the key: picking fields by hand
+  // (the command, PATH, HOME, CLAUDE_CONFIG_DIR, POWERSHELL_ENV, COMSPEC, PATHEXT) let a per-model variable such as
+  // CLAUDE_CODE_USE_BEDROCK, HTTPS_PROXY, or a token one backend reads answer for another.
+  const key = statusKey(env);
+  const held = statusCache.get(key);
+  let answer = held;
+  // A call already in flight answers this ask too, however fresh it asks to be; only a settled answer can be stale.
+  const inFlight = !!held && !held.settled;
+  if (!inFlight && (!held || options.fresh || Date.now() - held.at >= STATUS_TTL_MS)) {
+    answer = startStatus(env, key);
+    statusCache.set(key, answer);
+  }
+  return orAbort(answer!.status, signal);
+}
+
+async function probeClaudeStatus(env: Record<string, string>): Promise<ClaudeStatus> {
   const command = await resolveClaudeExecutable(env);
   if (!command) return { available: false, loggedIn: false, subscription: false, detail: INSTALL_HINT };
 
   let result: { code: number; stdout: string; stderr: string };
   try {
-    result = await captureProcess(command, ["auth", "status"], env, signal);
+    result = await captureProcess(command, ["auth", "status"], env);
   } catch (error) {
-    if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
     return {
       available: true,
