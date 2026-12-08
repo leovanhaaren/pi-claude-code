@@ -1,6 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { captureProcess, processEnvironment, readyClaudeCommand } from "./claude-cli.ts";
+import { describeUsageCreditsRejection, usageCreditsAllowed, usageCreditsChargeError } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
 
 /** Opt-in switch: registers the `web_search` tool. Off by default. */
@@ -77,15 +78,15 @@ export function buildSearchPrompt(params: WebSearchParams): string {
   ];
   if (domains.length) lines.push(`Set allowed_domains to: ${JSON.stringify(domains)}`);
   if (params.recency) lines.push(`Prefer results ${RECENCY_HINT[params.recency]}; the tool has no date filter, so reflect that in the query.`);
-  return lines.join("\n");
+  // One line: cmd.exe truncates a command line at the first line break, which would drop every flag after the prompt.
+  return lines.join(" ");
 }
 
 /** The CLI arguments for a search. Isolated from conversation workers: no MCP, no Pi tools, WebSearch only. */
-export function searchArgs(prompt: string, model?: string): string[] {
+export function searchArgs(prompt: string): string[] {
   return [
     "-p",
     prompt,
-    ...(model ? ["--model", model] : []),
     "--output-format",
     "stream-json",
     "--verbose",
@@ -110,8 +111,12 @@ export function searchArgs(prompt: string, model?: string): string[] {
 const LINKS = /Links:\s*(\[.*\])\s*$/mu;
 
 function linksFrom(content: unknown): WebSearchSource[] {
-  const text = typeof content === "string" ? content : JSON.stringify(content);
-  const match = LINKS.exec(text.split("\\n").join("\n"));
+  const text = Array.isArray(content)
+    ? content.map((block) => (typeof block?.text === "string" ? block.text : "")).join("\n")
+    : typeof content === "string"
+      ? content
+      : "";
+  const match = LINKS.exec(text);
   if (!match) return [];
   try {
     const parsed = JSON.parse(match[1]) as unknown;
@@ -126,7 +131,11 @@ function linksFrom(content: unknown): WebSearchSource[] {
 }
 
 /** Map Claude Code `stream-json` output from a search run to a result, or throw a clear error. */
-export function parseSearchOutput(stdout: string, query: string): WebSearchResult {
+export function parseSearchOutput(
+  stdout: string,
+  query: string,
+  allowUsageCredits = false,
+): WebSearchResult {
   const sources: WebSearchSource[] = [];
   let searched = false;
   let searchError: string | undefined;
@@ -147,15 +156,18 @@ export function parseSearchOutput(stdout: string, query: string): WebSearchResul
         if (block.is_error) searchError = typeof block.content === "string" ? block.content : JSON.stringify(block.content);
         else sources.push(...linksFrom(block.content));
       }
+    } else if (event.type === "rate_limit_event") {
+      if (event.rate_limit_info?.isUsingOverage === true && !allowUsageCredits) throw usageCreditsChargeError(event.rate_limit_info);
     } else if (event.type === "result") {
       final = event;
     }
   }
   if (!final) throw new Error("Claude Code web search ended without a result");
   if (final.is_error) {
-    throw new Error(`Claude Code web search failed (${final.subtype ?? "error"}): ${String(final.result ?? "no detail").slice(0, 500)}`);
+    const detail = String(final.result ?? "no detail").slice(0, 500);
+    throw new Error(describeUsageCreditsRejection(detail) ?? `Claude Code web search failed (${final.subtype ?? "error"}): ${detail}`);
   }
-  if (searchError) throw new Error(`Claude Code web search failed: ${searchError.slice(0, 500)}`);
+  if (searchError && !sources.length) throw new Error(`Claude Code web search failed: ${searchError.slice(0, 500)}`);
   if (!searched) throw new Error("Claude Code did not run WebSearch (the tool may be disabled or refused for this account)");
   const summary = String(final.result ?? "").trim();
   if (!summary && !sources.length) throw new Error(`Claude Code web search returned no results for ${JSON.stringify(query)}`);
@@ -181,11 +193,19 @@ export async function runWebSearch(
   const env = { ...process.env, ...envInput };
   const processEnv = processEnvironment(env, {});
   const command = await readyClaudeCommand(env, signal);
-  const { code, stdout, stderr } = await captureProcess(command, searchArgs(buildSearchPrompt(params)), processEnv, signal, timeoutMs);
+  const started = Date.now();
+  let captured: { code: number; stdout: string; stderr: string };
+  try {
+    captured = await captureProcess(command, searchArgs(buildSearchPrompt(params)), processEnv, signal, timeoutMs);
+  } catch (error) {
+    if (!signal?.aborted && Date.now() - started >= timeoutMs) throw new Error(`Claude Code web search timed out after ${Math.round(timeoutMs / 1000)}s`, { cause: error });
+    throw error;
+  }
+  const { code, stdout, stderr } = captured;
   if (code !== 0 && !stdout.includes('"type":"result"')) {
     throw new Error(`Claude Code web search failed (exit ${code})${stderr.trim() ? `: ${stderr.trim().slice(-500)}` : ""}`);
   }
-  return parseSearchOutput(stdout, params.query);
+  return parseSearchOutput(stdout, params.query, usageCreditsAllowed(env));
 }
 
 export function createWebSearchTool(getEnv: () => Record<string, string | undefined> = () => process.env) {

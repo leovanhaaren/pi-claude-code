@@ -4,7 +4,8 @@ This Pi extension lets you use your Claude Pro or Max subscription in Pi by
 routing all Claude model requests through the official Claude Code CLI.
 
 Pi still handles conversation history, approvals, compaction, and tool
-execution. Claude Code only talks to the model. It never runs Pi's tools. The only exception is the optional [web search](#web-search) tool, which runs a separate Claude Code process.
+execution. Claude Code only talks to the model. It runs no tools, except for the optional [web search](#web-search), which
+runs in a separate Claude Code process.
 
 > [!WARNING]
 > **The future of this extension is uncertain.** Right now it works by running

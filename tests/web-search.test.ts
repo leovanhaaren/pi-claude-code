@@ -74,6 +74,30 @@ test("maps CLI output to summary and de-duplicated sources", () => {
   );
 });
 
+test("prompt is a single line so cmd.exe keeps every later flag", () => {
+  const prompt = buildSearchPrompt({ query: "a\nb", allowedDomains: ["x.com"], recency: "week" });
+  assert.doesNotMatch(prompt, /[\r\n]/u);
+});
+
+test("reads sources from block-list content and tolerates one failed search", () => {
+  const block = [{ type: "text", text: links([{ title: "A", url: "https://a.test" }]) }];
+  const result = parseSearchOutput(ndjson([toolUse, toolResult("rate", true), toolResult(block), done("ok")]), "q");
+  assert.deepEqual(result.sources, [{ title: "A", url: "https://a.test" }]);
+});
+
+test("usage-credit charges fail the search unless allowed", () => {
+  const events = ndjson([toolUse, toolResult(links([{ title: "A", url: "https://a.test" }])), { type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: true } }, done("ok")]);
+  assert.throws(() => parseSearchOutput(events, "q"), /Claude Code billing/u);
+  assert.equal(parseSearchOutput(events, "q", true).summary, "ok");
+});
+
+test("a search that exceeds the timeout reports a timeout", async (t) => {
+  const { root, executable } = await fakeClaude(`setTimeout(() => {}, 30000);`);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { PI_CLAUDE_CODE_COMMAND: executable, ARGS_LOG: join(root, "args.log") };
+  await assert.rejects(runWebSearch({ query: "q" }, env, undefined, 500), /timed out after/u);
+});
+
 test("errors are explicit, never empty", () => {
   assert.throws(() => parseSearchOutput("", "q"), /without a result/u);
   assert.throws(() => parseSearchOutput(ndjson([done("hi")]), "q"), /did not run WebSearch/u);
