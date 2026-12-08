@@ -17,7 +17,7 @@ export type Recency = (typeof RECENCY_VALUES)[number];
 export const webSearchParameters = Type.Object({
   query: Type.String({ minLength: 1, maxLength: MAX_QUERY_LENGTH, description: "Search query" }),
   allowedDomains: Type.Optional(
-    Type.Array(Type.String({ minLength: 1 }), {
+    Type.Array(Type.String({ minLength: 1, maxLength: 253 }), {
       maxItems: MAX_DOMAINS,
       description: "Only return results from these domains, e.g. [\"nodejs.org\"]",
     }),
@@ -202,6 +202,10 @@ export async function runWebSearch(
     throw error;
   }
   const { code, stdout, stderr } = captured;
+  // On Windows the killed process exits with a plain code, so check the elapsed time here too.
+  if (code !== 0 && !signal?.aborted && Date.now() - started >= timeoutMs) {
+    throw new Error(`Claude Code web search timed out after ${Math.round(timeoutMs / 1000)}s`);
+  }
   if (code !== 0 && !stdout.includes('"type":"result"')) {
     throw new Error(`Claude Code web search failed (exit ${code})${stderr.trim() ? `: ${stderr.trim().slice(-500)}` : ""}`);
   }

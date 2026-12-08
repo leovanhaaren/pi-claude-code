@@ -107,6 +107,7 @@ executes it by running a separate one-shot `claude -p` with `--tools WebSearch
 its `stream-json` output (the `WebSearch` tool result's `Links` list and the
 final text) to a summary plus sources. Claude Code's search accepts
 `allowed_domains` but no date filter, so recency is expressed in the prompt.
-A missing `WebSearch` call, an error result, or an empty result is raised as an
-error. With the flag unset, no tool is registered and the launch arguments of
+A missing `WebSearch` call, an error result, a timeout, or an empty result is
+raised as an error; one failed search is tolerated when another returned
+sources. With the flag unset, no tool is registered and the launch arguments of
 conversation workers are unchanged.
