@@ -95,3 +95,18 @@ composition such as `oneOf`, `allOf`, and `anyOf` may be simplified or removed.
 Exact mid-conversation tool additions and removals, including prompt-cache
 preservation, work only on supported models. Other cases fall back to the
 current tool state and may lose prompt-cache reuse.
+
+## Web search
+
+Conversation workers cannot run Claude Code's own `WebSearch`: they start with
+`--tools ""`, a single turn, and a relay that forwards exactly one upstream
+request. Search is therefore a Pi tool. When `PI_CLAUDE_CODE_WEB_SEARCH` is
+enabled at extension load, `src/web-search.ts` registers `web_search`. Pi
+executes it by running a separate one-shot `claude -p` with `--tools WebSearch
+--allowedTools WebSearch`, an empty strict MCP config and `dontAsk`, and maps
+its `stream-json` output (the `WebSearch` tool result's `Links` list and the
+final text) to a summary plus sources. Claude Code's search accepts
+`allowed_domains` but no date filter, so recency is expressed in the prompt.
+A missing `WebSearch` call, an error result, or an empty result is raised as an
+error. With the flag unset, no tool is registered and the launch arguments of
+conversation workers are unchanged.

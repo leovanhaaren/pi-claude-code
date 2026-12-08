@@ -4,7 +4,7 @@ This Pi extension lets you use your Claude Pro or Max subscription in Pi by
 routing all Claude model requests through the official Claude Code CLI.
 
 Pi still handles conversation history, approvals, compaction, and tool
-execution. Claude Code only talks to the model. It never runs tools itself.
+execution. Claude Code only talks to the model. It never runs Pi's tools. The only exception is the optional [web search](#web-search) tool, which runs a separate Claude Code process.
 
 > [!WARNING]
 > **The future of this extension is uncertain.** Right now it works by running
@@ -71,6 +71,8 @@ These environment variables are optional:
 - `PI_CLAUDE_CODE_POWERSHELL`: PowerShell executable used to run a `.ps1`
   `PI_CLAUDE_CODE_COMMAND` (default: `pwsh` when installed, otherwise
   `powershell.exe`).
+- `PI_CLAUDE_CODE_WEB_SEARCH`: set to `1` to register a `web_search` tool
+  (default: off). See [Web search](#web-search).
 
 ### Windows
 
@@ -84,6 +86,29 @@ Both forms work as `PI_CLAUDE_CODE_COMMAND`:
   `-NoProfile` and `-ExecutionPolicy Bypass`. The extension prefers `pwsh`
   (PowerShell 7) because Windows PowerShell 5.1 cannot forward every quoted
   argument from a script to a native program.
+
+### Web search
+
+Off by default. With `PI_CLAUDE_CODE_WEB_SEARCH=1` in Pi's environment, the
+extension registers a `web_search` tool that the model can call. When the flag
+is unset nothing is registered and nothing changes in the requests or the
+Claude Code arguments.
+
+Parameters:
+
+- `query` (string, required)
+- `allowedDomains` (string array, optional): only return results from these
+  domains.
+- `recency` (`day`, `week`, `month` or `year`, optional): Claude Code's search
+  has no date filter, so this is passed as a preference in the query.
+
+The result is a text summary followed by numbered sources
+(`[1] title - url`) for citing; the structured form is in the result details.
+Each search runs a separate, short Claude Code process with only its
+`WebSearch` tool allowed, no MCP servers and no Pi tools, and counts against
+your plan limits like any other request. Failures (Claude Code missing or
+logged out, exhausted quota, a refused tool, a timeout after 90 seconds) are
+returned as tool errors, never as an empty result.
 
 ### Model discovery and privacy
 

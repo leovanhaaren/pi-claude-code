@@ -1,9 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getClaudeStatus } from "./claude-cli.ts";
 import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
+import { createWebSearchTool, webSearchEnabled } from "./web-search.ts";
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
+
+  // Opt-in: nothing is registered, and no tool reaches the model, unless set.
+  if (webSearchEnabled(claudeCodeEnv())) pi.registerTool(createWebSearchTool(claudeCodeEnv));
 
   pi.registerCommand("claude-code-status", {
     description: "Check the Claude Code executable and subscription login",
