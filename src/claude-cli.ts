@@ -779,29 +779,72 @@ function setCacheBreakpoint(message: NativeRequestMessage): void {
   (last as Record<string, unknown>).cache_control = { type: "ephemeral", ttl: "1h" };
 }
 
+/** Content blocks Anthropic counts toward the breakpoint limit: a message's blocks and those inside its tool results. */
+function markableBlocks(content: unknown): ContentBlock[] {
+  if (!Array.isArray(content)) return [];
+  const blocks: ContentBlock[] = [];
+  for (const block of content) {
+    if (!isBlock(block)) continue;
+    blocks.push(block);
+    if (block.type === "tool_result") blocks.push(...markableBlocks(block.content));
+  }
+  return blocks;
+}
+
+function hasCacheBreakpoint(message: NativeRequestMessage | undefined): boolean {
+  return !!message && markableBlocks(message.content).some((block) => block.cache_control);
+}
+
+function clearCacheBreakpoints(message: NativeRequestMessage): void {
+  for (const block of markableBlocks(message.content)) delete block.cache_control;
+}
+
 function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  // This function owns every breakpoint outside system messages. Claude Code
-  // marks its own tail (often the last user message, ahead of a trailing
-  // reminder), and keeping that marker beside ours exceeds Anthropic's
-  // four-breakpoint limit once a previous query boundary is marked too.
-  for (const message of messages) {
-    if (message.role !== "system") message.content = withoutCacheControl(message.content);
-  }
+  let environmentEnd = 1;
+  while (messages[environmentEnd]?.role === "system") environmentEnd += 1;
+  const environmentMarked = messages.slice(1, environmentEnd).some(hasCacheBreakpoint);
+
+  // This function owns every breakpoint in messages. Claude Code marks its own
+  // tail (often the last user message, ahead of a trailing reminder) and some
+  // reminders; keeping those beside ours exceeds Anthropic's four-breakpoint limit.
+  for (const message of messages) clearCacheBreakpoints(message);
+
   if (userIndexes.length >= 3) {
     // Claude permits four cache breakpoints. Its two system-prompt markers
     // consume half of them, so once a prior queried user exists, move the
     // native environment marker to that exact previous query boundary. This
     // avoids relying on automatic lookback (notably unreliable with images).
-    for (const message of messages) {
-      if (message.role === "system") message.content = withoutCacheControl(message.content);
-    }
     setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
+  } else if (environmentMarked && environmentEnd > 1) {
+    setCacheBreakpoint(messages[environmentEnd - 1]!);
   }
   const final = messages.at(-1);
   if (final) setCacheBreakpoint(final);
+}
+
+const MAX_CACHE_BREAKPOINTS = 4;
+
+/**
+ * Anthropic rejects a request with more than four cache_control blocks. Drop
+ * the earliest extras: tools, system and messages form one prefix, so a later
+ * breakpoint still caches what an earlier one covered.
+ */
+function enforceCacheBreakpointLimit(payload: {
+  tools?: unknown;
+  system?: unknown;
+  messages?: NativeRequestMessage[];
+}): void {
+  const marked: ContentBlock[] = [
+    ...(Array.isArray(payload.tools) ? payload.tools.filter(isBlock) : []),
+    ...(Array.isArray(payload.system) ? payload.system.filter(isBlock) : []),
+    ...(payload.messages ?? []).flatMap((message) => markableBlocks(message.content)),
+  ].filter((block) => block.cache_control);
+  for (const block of marked.slice(0, Math.max(0, marked.length - MAX_CACHE_BREAKPOINTS))) {
+    delete block.cache_control;
+  }
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -933,6 +976,7 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
@@ -962,6 +1006,7 @@ export function rewriteInitialRequest(
     normalizeLeadingSystemCache(payload.system);
   }
   if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  enforceCacheBreakpointLimit(payload);
 
   return Buffer.from(JSON.stringify(payload));
 }

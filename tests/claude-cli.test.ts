@@ -370,6 +370,92 @@ test("drops Claude Code's tail marker before replay breakpoints once three user 
   assert.deepEqual(marked, [false, false, false, true, false, false, true]);
 });
 
+test("keeps the native shape within four breakpoints with two user turns and a marked mid reminder", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const messages: WireMessage[] = [
+    { role: "user", content: [text("run it")] },
+    { role: "system", content: [{ ...text("environment"), cache_control: marker }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: { cache_control: "kept" } }] },
+    {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: marker }] }],
+    },
+    {
+      role: "system",
+      content: [
+        { ...text("date reminder"), cache_control: marker },
+        text("parallel tool nudge"),
+      ],
+    },
+  ];
+  const body = {
+    tools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+    system: [
+      { ...text("identity"), cache_control: marker },
+      { ...text("prompt"), cache_control: marker },
+    ],
+    messages,
+  };
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(body)),
+      framesFor(withoutMarkers(messages) as WireMessage[]),
+      [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }],
+      [{ beforeAssistant: null, content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "mcp__pi__alpha" } }] }],
+    ).toString("utf8"),
+  );
+  const count = (value: unknown): number =>
+    Array.isArray(value)
+      ? value.reduce((sum: number, child) => sum + count(child), 0)
+      : value && typeof value === "object"
+        ? Object.entries(value).reduce(
+            (sum: number, [key, child]) => sum + (key === "cache_control" && typeof child === "object" ? 1 : count(child)),
+            0,
+          )
+        : 0;
+  assert.equal(count(rewritten), 4);
+  // Tools, the system prompt, the environment and the trailing injection keep one marker each.
+  assert.equal(count(rewritten.tools), 1);
+  assert.equal(count(rewritten.system), 1);
+  const marked = (rewritten.messages as WireMessage[]).map((message) => count(message) > 0);
+  assert.deepEqual(marked, [false, true, false, false, false, true]);
+  // A tool argument that happens to be named cache_control is history, not a breakpoint.
+  assert.equal(rewritten.messages[2].content[0].input.cache_control, "kept");
+});
+
+test("drops the earliest breakpoints when Claude Code marks tools and the system prompt", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const messages: WireMessage[] = [
+    { role: "user", content: [text("first")] },
+    { role: "system", content: [text("environment")] },
+    { role: "assistant", content: [text("one")] },
+    { role: "user", content: [text("second")] },
+    { role: "assistant", content: [text("two")] },
+    { role: "user", content: [text("third")] },
+  ];
+  const body = {
+    tools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+    system: [
+      { ...text("identity"), cache_control: marker },
+      { ...text("prompt"), cache_control: marker },
+    ],
+    messages,
+  };
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(body)),
+      framesFor(messages),
+      [{ role: "system", content: [text("environment")] }],
+    ).toString("utf8"),
+  );
+  // Five markers: the tool marker, the earliest, is the one dropped.
+  assert.equal(rewritten.tools[0].cache_control, undefined);
+  assert.deepEqual(rewritten.system[0].cache_control, marker);
+  assert.deepEqual(rewritten.system[1].cache_control, marker);
+  assert.deepEqual(rewritten.messages[3].content.at(-1).cache_control, marker);
+  assert.deepEqual(rewritten.messages.at(-1).content.at(-1).cache_control, marker);
+});
+
 const userFrame = (text: string) => ({
   type: "user" as const,
   message: { role: "user" as const, content: [{ type: "text", text }] },
