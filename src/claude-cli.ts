@@ -783,6 +783,13 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
+  // This function owns every breakpoint outside system messages. Claude Code
+  // marks its own tail (often the last user message, ahead of a trailing
+  // reminder), and keeping that marker beside ours exceeds Anthropic's
+  // four-breakpoint limit once a previous query boundary is marked too.
+  for (const message of messages) {
+    if (message.role !== "system") message.content = withoutCacheControl(message.content);
+  }
   if (userIndexes.length >= 3) {
     // Claude permits four cache breakpoints. Its two system-prompt markers
     // consume half of them, so once a prior queried user exists, move the

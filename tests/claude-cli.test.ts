@@ -329,6 +329,47 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
   assert.deepEqual(final.at(-1)?.cache_control, marker);
 });
 
+test("drops Claude Code's tail marker before replay breakpoints once three user turns exist", () => {
+  // Claude Code marks the last tool result and appends an unmarked reminder;
+  // keeping its marker beside the previous-query and final markers sent five.
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const messages: WireMessage[] = [
+    { role: "user", content: [text("run it")] },
+    { role: "system", content: [{ ...text("environment"), cache_control: marker }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "one" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "mcp__pi__bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "two", cache_control: marker }] },
+    { role: "system", content: [text("date reminder")] },
+  ];
+  const body = {
+    system: [
+      { ...text("identity"), cache_control: marker },
+      { ...text("prompt"), cache_control: marker },
+    ],
+    messages,
+  };
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(body)),
+      framesFor(withoutMarkers(messages) as WireMessage[]),
+      [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }],
+    ).toString("utf8"),
+  );
+  const count = (value: unknown): number =>
+    Array.isArray(value)
+      ? value.reduce((sum: number, child) => sum + count(child), 0)
+      : value && typeof value === "object"
+        ? Object.entries(value).reduce(
+            (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
+            0,
+          )
+        : 0;
+  assert.equal(count(rewritten), 4);
+  const marked = (rewritten.messages as WireMessage[]).map((message) => count(message) > 0);
+  assert.deepEqual(marked, [false, false, false, true, false, false, true]);
+});
+
 const userFrame = (text: string) => ({
   type: "user" as const,
   message: { role: "user" as const, content: [{ type: "text", text }] },
