@@ -65,7 +65,7 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
 
 function normalizeForeignMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
+  return messages.flatMap((message): Message | Message[] => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
@@ -76,6 +76,8 @@ function normalizeForeignMessages(messages: Message[], model: Model<any>): Messa
     ) {
       return message;
     }
+    // Removing foreign reasoning must not manufacture an empty native reply.
+    if (message.content.every((block) => block.type === "thinking")) return [];
     return {
       ...message,
       diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
@@ -221,9 +223,9 @@ function toolResultContent(message: ToolResultMessage): string | unknown[] {
 function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
   const blocks: NativeContentBlock[] = [];
   for (const block of message.content) {
-    if (block.type === "text" && block.text.trim()) {
+    if (block.type === "text") {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-    } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {
+    } else if (block.type === "thinking" && block.thinkingSignature) {
       if (block.redacted) {
         blocks.push({ type: "redacted_thinking", data: block.thinkingSignature });
       } else {
@@ -290,7 +292,7 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
       ];
     }
 
-    if (blocks.length === 0) continue;
+    if (role === "user" && blocks.length === 0) continue;
     const previous = frames.at(-1);
     if (role === "user" && previous?.type === "user") {
       previous.message.content.push(...blocks);
@@ -433,7 +435,7 @@ export function prepareNativeTranscript(
     if (message.role === "system") {
       const blocks = nativeSystemBlocks(message);
       if (blocks.length) pending.push(blocks);
-    } else if (message.role === "assistant" && assistantContent(message).length > 0) {
+    } else if (message.role === "assistant") {
       flush(assistantOrdinal);
       assistantOrdinal += 1;
     }

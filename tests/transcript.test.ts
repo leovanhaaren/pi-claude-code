@@ -22,6 +22,18 @@ const usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+test("preserves blank and signed assistant boundaries without a native carrier", () => {
+  const user = { role: "user", content: "next", timestamp: 0 } as const;
+  const assistant = sameModelAssistant([], "stop");
+  const frames = prepareFrames([
+    user, assistant, user, { ...assistant, content: [{ type: "text", text: " " }] }, user,
+    { ...assistant, content: [{ type: "thinking", thinking: "", thinkingSignature: "signed" }] }, user,
+  ]);
+  assert.deepEqual(frames.filter((f) => f.type === "assistant").map((f) => f.message.content), [
+    [], [{ type: "text", text: " " }], [{ type: "thinking", thinking: "", signature: "signed" }],
+  ]);
+});
+
 test("prepares replay frames and groups tool results", () => {
   const assistant: AssistantMessage = {
     role: "assistant",
@@ -329,6 +341,15 @@ function sameModelAssistant(
     ...extra,
   };
 }
+
+test("does not turn discarded foreign thinking into an empty assistant frame", () => {
+  const user = { role: "user", content: "next", timestamp: 0 } as const;
+  const foreign = sameModelAssistant([{ type: "thinking", thinking: "", thinkingSignature: "other" }], "stop", {
+    model: "other",
+  });
+  const frames = prepareFrames(prepareMessages([user, foreign, user], claudeCodeModel));
+  assert.deepEqual(frames.map((frame) => frame.type), ["user"]);
+});
 
 test("drops errored assistant messages and their tool calls before replay", () => {
   const errored = sameModelAssistant(

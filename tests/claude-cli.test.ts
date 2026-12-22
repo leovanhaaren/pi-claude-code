@@ -224,6 +224,22 @@ test("refuses requests that do not line up with Pi's history", () => {
       ),
     /lost a tool_result block in user message 1/,
   );
+  assert.throws(
+    () => rewrite(frames.filter((frame) => frame.type === "user").map((frame) => frame.message), frames),
+    /lost a conversation boundary/,
+  );
+});
+
+test("preserves native tool caller metadata stripped during replay", () => {
+  const tool = { type: "tool_use", id: "t1", name: "read", input: {} };
+  const wire = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [tool] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+  ];
+  const frames = framesFor(wire);
+  frames[1]!.message.content = [{ ...tool, caller: { type: "direct" } }];
+  assert.deepEqual(rewrite(wire, frames)[1]?.content, frames[1]!.message.content);
 });
 
 test("injects native system history at assistant boundaries", () => {
@@ -554,6 +570,13 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, usage, ...echoUuid(frame)}));
     continue;
   }
+  if (process.env.THINK_ONLY) {
+    const content = [{type: "thinking", thinking: "", signature: "signed"}];
+    console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
+    console.log(JSON.stringify({type: "assistant", message: {id, role: "assistant", content, stop_reason: "end_turn", usage}}));
+    console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage, ...echoUuid(frame)}));
+    continue;
+  }
   if (process.env.NATIVE_ERROR) {
     const content = [{type: "text", text: "Usage limit"}];
     console.log(JSON.stringify({type: "assistant", error: "rate_limit", message: {id, role: "assistant", content, usage}}));
@@ -790,6 +813,11 @@ for await (const line of input) {
     assert.equal(placeholder.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 11);
 
+    await closeClaudeProcesses();
+    const thinking = await warmTurns("thinking-session", { THINK_ONLY: "1" });
+    assert.equal(thinking.message.id, "m_fake");
+    assert.equal(cachedClaudeProcessCount(), 0);
+
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
       runClaudeRequest({ ...common, env: { ...common.env, NATIVE_ERROR: "1" }, frames: [userFrame("one")] }),
@@ -843,13 +871,11 @@ const input = readline.createInterface({input: process.stdin, crlfDelay: Infinit
 for await (const line of input) {
   const frame = JSON.parse(line);
   if (frame.type === "assistant") {
-    // The CLI drops literal placeholders before replacing thinking-only
-    // replies with its own placeholder. Only the former merges users.
-    const blocks = frame.message.content;
-    if (blocks.some(b => b.text === "(no content)")) continue;
-    if (blocks.every(b => b.type === "thinking")) {
+    const blocks = frame.message.content.filter(b => !["thinking", "redacted_thinking"].includes(b.type));
+    if (blocks.some(b => b.text === "(no content)" || b.text?.trim() === "")) continue;
+    if (!blocks.length) {
       messages.push({role: "assistant", content: [{type: "text", text: "(no content)"}]});
-    } else messages.push(frame.message);
+    } else messages.push({...frame.message, content: blocks});
     continue;
   }
   if (messages.at(-1)?.role === "user") messages.at(-1).content.push(...frame.message.content);
@@ -922,8 +948,32 @@ test("keeps all six users when thinking-only and literal placeholder replies coe
     forwarded = JSON.parse(body).messages;
     response.writeHead(400).end("{}");
   }, frames);
+  assert.deepEqual(forwarded, history, message);
+  assert.deepEqual(frames.map((frame) => frame.message), history);
+});
+
+test("retains consecutive boundaries without sending empty or blank assistant content", async () => {
+  const thinking = { type: "thinking", thinking: "", signature: "signed" };
+  const history: WireMessage[] = [{ role: "user", content: [text("start")] }];
+  for (const content of [
+    [], [text("")], [text("  ")], [thinking], [{ type: "redacted_thinking", data: "opaque" }],
+    [thinking, text("answer")], [thinking, text("(no content)")], [thinking, text("\n")], [text(" "), text("ok")],
+  ]) {
+    history.push({ role: "assistant", content }, { role: "user", content: [text(String(history.length))] });
+  }
+  const frames = framesFor(history);
+  for (const frame of frames.slice(0, -1)) if (frame.type === "user") frame.shouldQuery = false;
+  let forwarded;
+  const { message } = await failingUpstreamTurn(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    forwarded = JSON.parse(body).messages;
+    response.writeHead(400).end("{}");
+  }, frames);
   const expected = structuredClone(history);
-  expected[1]!.content = [text("(no content)")];
+  for (const index of [1, 3, 5]) expected[index]!.content = [text("(no content)")];
+  expected[15]!.content = [thinking];
+  expected[17]!.content = [text("ok")];
   assert.deepEqual(forwarded, expected, message);
   assert.deepEqual(frames.map((frame) => frame.message), history);
 });

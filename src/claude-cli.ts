@@ -679,19 +679,30 @@ export function processEnvironment(
   return env;
 }
 
-// Claude Code drops this literal assistant placeholder and merges its neighboring
-// users. Escape only during CLI replay; Pi and the upstream API keep the original.
+// Claude Code drops blank and literal placeholder replies, and can merge users
+// around a thinking-only reply in a warm process. Give replay a text boundary;
+// the relay restores the original blocks, including signatures, from Pi.
 const NO_CONTENT = "(no content)";
 
-function isPlaceholder(block: unknown): block is ContentBlock & { type: "text"; text: typeof NO_CONTENT } {
-  return isBlock(block) && block.type === "text" && block.text === NO_CONTENT;
+function isBlankText(block: unknown): boolean {
+  return isBlock(block) && block.type === "text" && typeof block.text === "string" && !block.text.trim();
 }
 
-function escapePlaceholder(frame: NativeFrame, marker: string): NativeFrame {
-  if (frame.type !== "assistant" || !frame.message.content.some(isPlaceholder)) return frame;
-  const content = frame.message.content.map((block) =>
-    isPlaceholder(block) ? { ...block, text: marker } : block,
-  );
+function needsReplayBoundary(block: unknown): boolean {
+  return isBlankText(block) || (isBlock(block) && block.type === "text" && block.text === NO_CONTENT);
+}
+
+function isReasoning(block: unknown): boolean {
+  return isBlock(block) && (block.type === "thinking" || block.type === "redacted_thinking");
+}
+
+function escapeReplayBoundary(frame: NativeFrame, marker: string): NativeFrame {
+  if (frame.type !== "assistant") return frame;
+  const blocks = frame.message.content;
+  const replacement = { type: "text", text: marker };
+  const content = blocks.every(isReasoning)
+    ? [replacement]
+    : blocks.map((block) => needsReplayBoundary(block) ? replacement : block);
   return { ...frame, message: { ...frame.message, content } };
 }
 
@@ -988,7 +999,6 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
-  placeholderMarker?: string,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -1001,16 +1011,28 @@ export function rewriteInitialRequest(
     throw new Error("Claude Code request is missing its initial user message");
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
-  if (placeholderMarker && messages) {
-    for (const message of messages) {
-      if (message.role !== "assistant") continue;
-      if (message.content === placeholderMarker) message.content = NO_CONTENT;
-      if (!Array.isArray(message.content)) continue;
-      for (const block of message.content) {
-        if (isBlock(block) && block.type === "text" && block.text === placeholderMarker) block.text = NO_CONTENT;
-      }
-    }
+  // Even fresh replay can strip signed reasoning and tool caller metadata,
+  // or substitute "(no content)" for an entire turn.
+  const conversation = messages!.filter((message) => message.role !== "system");
+  if (conversation.length !== frames.length || conversation.some((message, i) => message.role !== frames[i]!.type)) {
+    throw new Error("Claude Code request lost a conversation boundary during replay");
   }
+  conversation.forEach((message, i) => {
+    if (message.role !== "assistant") return;
+    const blocks = frames[i]!.message.content;
+    if (
+      !blocks.length ||
+      blocks.some((block) =>
+        isReasoning(block) || needsReplayBoundary(block) ||
+        (isBlock(block) && block.type === "tool_use" && "caller" in block)
+      )
+    ) {
+      // The Messages API needs nonblank text and nonempty history turns.
+      // Keep Claude's placeholder only if no replayable block remains.
+      const content = blocks.filter((block) => !isBlankText(block));
+      message.content = content.length ? structuredClone(content) : [{ type: "text", text: NO_CONTENT }];
+    }
+  });
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
@@ -1248,8 +1270,11 @@ class ClaudeProcess {
     // result. Our inert MCP response is therefore part of its hidden history,
     // while Pi will append the real tool result. That state is not a faithful
     // continuation and must be discarded; the next request replays from Pi.
-    // A native placeholder hasn't gone through replay escaping yet either.
-    if (message.content.some((block) => block.type === "tool_use" || isPlaceholder(block))) {
+    // A reply requiring a replay boundary hasn't been escaped yet either.
+    if (
+      message.content.every(isReasoning) ||
+      message.content.some((block) => block.type === "tool_use" || needsReplayBoundary(block))
+    ) {
       this.tipHash = undefined;
       return false;
     }
@@ -1284,7 +1309,6 @@ class ClaudeProcess {
           input.frames,
           input.initialSystemMessages,
           input.nativeSystemInjections,
-          this.placeholderMarker,
         ),
       input.betas,
     );
@@ -1303,7 +1327,7 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, escapePlaceholder(frame, this.placeholderMarker));
+        const uuid = await writeFrame(this.child, escapeReplayBoundary(frame, this.placeholderMarker));
         if (frame.shouldQuery === false) {
           for (;;) {
             const event = await this.queue.next(input.signal, this.timeoutMs);
