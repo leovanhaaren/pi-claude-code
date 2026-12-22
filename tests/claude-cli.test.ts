@@ -544,7 +544,7 @@ for await (const line of input) {
   if (frame.type !== "user") continue;
   queryCount += 1;
   const requestedTool = frame.message?.content?.some?.(block => block.type === "text" && block.text === "call-tool");
-  const text = queryCount === 1 ? "ok" : \`ok\${queryCount}\`;
+  const text = process.env.EMPTY_REPLY ? "(no content)" : queryCount === 1 ? "ok" : \`ok\${queryCount}\`;
   const id = queryCount === 1 ? "m_fake" : \`m_fake_\${queryCount}\`;
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
   if (requestedTool) {
@@ -786,6 +786,10 @@ for await (const line of input) {
     assert.equal(bare.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
 
+    const placeholder = await warmTurns("placeholder-session", { EMPTY_REPLY: "1" });
+    assert.equal(placeholder.message.id, "m_fake");
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 11);
+
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
       runClaudeRequest({ ...common, env: { ...common.env, NATIVE_ERROR: "1" }, frames: [userFrame("one")] }),
@@ -806,6 +810,7 @@ for await (const line of input) {
  */
 async function failingUpstreamTurn(
   upstream?: (request: http.IncomingMessage, response: http.ServerResponse) => void,
+  frames: NativeFrame[] = framesFor([{ role: "user", content: [text("hi")] }]),
 ): Promise<{ message: string; retryable: boolean }> {
   let server: http.Server | undefined;
   let port: number;
@@ -833,15 +838,25 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
   process.exit(0);
 }
+const messages = [];
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of input) {
   const frame = JSON.parse(line);
-  if (frame.type !== "user") continue;
+  if (frame.type === "assistant") {
+    if (!frame.message.content.some(b => b.text === "(no content)")) messages.push(frame.message);
+    continue;
+  }
+  if (messages.at(-1)?.role === "user") messages.at(-1).content.push(...frame.message.content);
+  else messages.push(frame.message);
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0, is_error: false}));
+    continue;
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {
         method: "POST",
-        body: JSON.stringify({messages: [frame.message]}),
+        body: JSON.stringify({messages}),
       });
       await response.text();
     } catch {}
@@ -857,7 +872,7 @@ for await (const line of input) {
     const error = await runClaudeRequest({
       model: "sonnet",
       cwd: root,
-      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      frames,
       systemPrompt: "system",
       manifest: [],
       extraBody: { tools: [] },
@@ -876,6 +891,25 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("preserves a (no content) assistant boundary through CLI replay and the relay", async () => {
+  const history = [
+    { role: "user", content: [text("before")] },
+    { role: "assistant", content: [{ type: "thinking", thinking: "test", signature: "signed" }, text("(no content)")] },
+    { role: "user", content: [text("after")] },
+  ];
+  const frames = framesFor(history);
+  frames[0]!.shouldQuery = false;
+  let forwarded;
+  const { message } = await failingUpstreamTurn(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    forwarded = JSON.parse(body).messages;
+    response.writeHead(400).end("{}");
+  }, frames);
+  assert.deepEqual(forwarded, history, message);
+  assert.deepEqual(frames.map((frame) => frame.message), history);
+});
 
 test("reports a dropped upstream stream as a retryable error", async () => {
   // Anthropic answers 200, starts streaming, then the connection drops.

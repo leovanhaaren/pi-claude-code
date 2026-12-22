@@ -679,6 +679,22 @@ export function processEnvironment(
   return env;
 }
 
+// Claude Code drops this literal assistant placeholder and merges its neighboring
+// users. Escape only during CLI replay; Pi and the upstream API keep the original.
+const NO_CONTENT = "(no content)";
+
+function isPlaceholder(block: unknown): block is ContentBlock & { type: "text"; text: typeof NO_CONTENT } {
+  return isBlock(block) && block.type === "text" && block.text === NO_CONTENT;
+}
+
+function escapePlaceholder(frame: NativeFrame, marker: string): NativeFrame {
+  if (frame.type !== "assistant" || !frame.message.content.some(isPlaceholder)) return frame;
+  const content = frame.message.content.map((block) =>
+    isPlaceholder(block) ? { ...block, text: marker } : block,
+  );
+  return { ...frame, message: { ...frame.message, content } };
+}
+
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
 async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
   if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
@@ -972,6 +988,7 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  placeholderMarker?: string,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -984,6 +1001,16 @@ export function rewriteInitialRequest(
     throw new Error("Claude Code request is missing its initial user message");
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
+  if (placeholderMarker && messages) {
+    for (const message of messages) {
+      if (message.role !== "assistant") continue;
+      if (message.content === placeholderMarker) message.content = NO_CONTENT;
+      if (!Array.isArray(message.content)) continue;
+      for (const block of message.content) {
+        if (isBlock(block) && block.type === "text" && block.text === placeholderMarker) block.text = NO_CONTENT;
+      }
+    }
+  }
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
@@ -1069,6 +1096,8 @@ class ClaudeProcess {
   readonly createdAt = Date.now();
   lastUsed = this.createdAt;
 
+  // Reused workers retain escaped history across turns.
+  private readonly placeholderMarker = randomUUID();
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
@@ -1219,7 +1248,8 @@ class ClaudeProcess {
     // result. Our inert MCP response is therefore part of its hidden history,
     // while Pi will append the real tool result. That state is not a faithful
     // continuation and must be discarded; the next request replays from Pi.
-    if (message.content.some((block) => block.type === "tool_use")) {
+    // A native placeholder hasn't gone through replay escaping yet either.
+    if (message.content.some((block) => block.type === "tool_use" || isPlaceholder(block))) {
       this.tipHash = undefined;
       return false;
     }
@@ -1248,7 +1278,14 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) =>
+        rewriteInitialRequest(
+          body,
+          input.frames,
+          input.initialSystemMessages,
+          input.nativeSystemInjections,
+          this.placeholderMarker,
+        ),
       input.betas,
     );
 
@@ -1266,7 +1303,7 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
+        const uuid = await writeFrame(this.child, escapePlaceholder(frame, this.placeholderMarker));
         if (frame.shouldQuery === false) {
           for (;;) {
             const event = await this.queue.next(input.signal, this.timeoutMs);

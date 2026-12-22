@@ -48,10 +48,11 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 ## Process reuse
 
 Linear conversations may reuse a warm Claude Code process. Only exact linear
-continuations reuse one. Branches, edits, configuration changes, errors, and
-tool-use boundaries fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+continuations reuse one. Branches, edits, configuration changes, errors,
+tool-use boundaries and replies containing a literal `(no content)` text
+block fall back to a fresh process, which replays Pi's full conversation.
+At most two processes are retained, and no process is retained for more than
+five minutes.
 
 ## Local turn relay
 
@@ -69,6 +70,8 @@ tool execution. In particular, it:
   it, preserving signed thinking, tool arguments, usage, and the native stop
   reason. This lets Pi retain a valid tool request even when Claude Code later
   reports an `error_max_turns` boundary or a synthetic recovery error;
+- restores literal `(no content)` assistant blocks escaped during replay to
+  prevent Claude Code from dropping them and merging adjacent user messages;
 - rebuilds every user message from Pi's own history. Claude Code adds
   reminders to user messages and tool results (auto-memory, CLAUDE.md, the
   account email, attachments). The relay matches Pi's blocks to Claude Code's
