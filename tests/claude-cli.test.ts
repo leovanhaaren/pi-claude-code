@@ -843,7 +843,13 @@ const input = readline.createInterface({input: process.stdin, crlfDelay: Infinit
 for await (const line of input) {
   const frame = JSON.parse(line);
   if (frame.type === "assistant") {
-    if (!frame.message.content.some(b => b.text === "(no content)")) messages.push(frame.message);
+    // The CLI drops literal placeholders before replacing thinking-only
+    // replies with its own placeholder. Only the former merges users.
+    const blocks = frame.message.content;
+    if (blocks.some(b => b.text === "(no content)")) continue;
+    if (blocks.every(b => b.type === "thinking")) {
+      messages.push({role: "assistant", content: [{type: "text", text: "(no content)"}]});
+    } else messages.push(frame.message);
     continue;
   }
   if (messages.at(-1)?.role === "user") messages.at(-1).content.push(...frame.message.content);
@@ -891,6 +897,36 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("keeps all six users when thinking-only and literal placeholder replies coexist", async () => {
+  const thinking = { type: "thinking", thinking: "test", signature: "signed" };
+  const history = [
+    { role: "user", content: [text("one")] },
+    { role: "assistant", content: [thinking] },
+    { role: "user", content: [text("two")] },
+    { role: "assistant", content: [text("normal")] },
+    { role: "user", content: [text("three")] },
+    { role: "assistant", content: [text("normal")] },
+    { role: "user", content: [text("four")] },
+    { role: "assistant", content: [text("normal")] },
+    { role: "user", content: [text("five")] },
+    { role: "assistant", content: [thinking, text("(no content)")] },
+    { role: "user", content: [text("six")] },
+  ];
+  const frames = framesFor(structuredClone(history));
+  for (const frame of frames.slice(0, -1)) if (frame.type === "user") frame.shouldQuery = false;
+  let forwarded;
+  const { message } = await failingUpstreamTurn(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    forwarded = JSON.parse(body).messages;
+    response.writeHead(400).end("{}");
+  }, frames);
+  const expected = structuredClone(history);
+  expected[1]!.content = [text("(no content)")];
+  assert.deepEqual(forwarded, expected, message);
+  assert.deepEqual(frames.map((frame) => frame.message), history);
+});
 
 test("preserves a (no content) assistant boundary through CLI replay and the relay", async () => {
   const history = [
